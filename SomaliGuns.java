@@ -243,7 +243,7 @@ public class SomaliGuns {
         @SubscribeEvent(priority = EventPriority.HIGHEST)
         public static void onRenderHand(RenderHandEvent event) {
             if (holdingGun()) {
-                event.getPoseStack().translate(x * 0.5, y * 0.35, 0.0);
+                event.getPoseStack().translate(x * 0.22, y * 0.12, 0.0);
             }
         }
 
@@ -268,14 +268,22 @@ public class SomaliGuns {
             Vec2 pose = VISIBLE.get(player.getUUID());
             if (pose == null || (pose.x == 0 && pose.y == 0) || !isTaczGun(player.getMainHandItem())) return;
 
-            float xRot = -Mth.HALF_PI + head.xRot * (1 - pose.y) - pose.y * 1.3f;
-            float yRot = head.yRot + pose.x * 1.2f;
+            // Руки смотрят вперёд, чтобы ствол не задирался в небо
+            float xRot = -Mth.HALF_PI + head.xRot;
             rightArm.xRot = xRot;
-            rightArm.yRot = yRot - 0.1f;
+            rightArm.yRot = head.yRot - 0.1f;
             rightArm.zRot = 0;
             leftArm.xRot = xRot;
-            leftArm.yRot = yRot + 0.4f;
+            leftArm.yRot = head.yRot + 0.5f;
             leftArm.zRot = 0;
+
+            // Сам вынос: двигаем плечи (в пикселях модели, 16 = 1 блок)
+            float up = pose.y * 10f;
+            float side = -pose.x * 9f;
+            rightArm.y -= up;
+            leftArm.y -= up;
+            rightArm.x += side;
+            leftArm.x += side;
             rightSleeve.copyFrom(rightArm);
             leftSleeve.copyFrom(leftArm);
         }
