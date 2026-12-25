@@ -1,6 +1,8 @@
 package com.example.somaliguns;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.model.EntityModel;
 import net.minecraft.client.model.PlayerModel;
 import net.minecraft.client.model.geom.ModelLayers;
@@ -15,6 +17,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -25,6 +28,7 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.EntityRenderersEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
+import net.minecraftforge.client.event.RenderGuiEvent;
 import net.minecraftforge.client.event.RenderHandEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
@@ -38,6 +42,7 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 import net.minecraftforge.registries.ForgeRegistries;
 import org.lwjgl.glfw.GLFW;
+import org.lwjgl.opengl.GL11;
 
 import java.lang.reflect.Field;
 import java.util.HashMap;
@@ -187,6 +192,21 @@ public class SomaliGuns {
         private static boolean free;
         private static float lockYaw, lockPitch;
 
+        private static final Map<UUID, HumanoidArm> SWAPPED = new HashMap<>();
+
+        private static void updateHands() {
+            for (AbstractClientPlayer p : Minecraft.getInstance().level.players()) {
+                Vec2 pose = VISIBLE.get(p.getUUID());
+                boolean left = pose != null && pose.x < -0.15f && isTaczGun(p.getMainHandItem());
+                if (left) {
+                    SWAPPED.putIfAbsent(p.getUUID(), p.getMainArm());
+                    p.setMainArm(HumanoidArm.LEFT);
+                } else if (SWAPPED.containsKey(p.getUUID())) {
+                    p.setMainArm(SWAPPED.remove(p.getUUID()));
+                }
+            }
+        }
+
         private static boolean holdingGun() {
             LocalPlayer player = Minecraft.getInstance().player;
             return player != null && isTaczGun(player.getMainHandItem());
@@ -232,6 +252,8 @@ public class SomaliGuns {
                 y = Mth.approach(y, 0, 0.25f);
             }
 
+            updateHands();
+
             if (x != sentX || y != sentY) {
                 sentX = x;
                 sentY = y;
@@ -244,7 +266,23 @@ public class SomaliGuns {
         public static void onRenderHand(RenderHandEvent event) {
             if (holdingGun()) {
                 event.getPoseStack().translate(x * 0.22, y * 0.12, 0.0);
+                if (x < -0.15f) {
+                    event.getPoseStack().scale(-1f, 1f, 1f);
+                    // При отражении грани выворачиваются, поэтому меняем направление обхода
+                    GL11.glFrontFace(GL11.GL_CW);
+                }
             }
+        }
+
+        // Возвращаем обычные настройки до отрисовки интерфейса
+        @SubscribeEvent
+        public static void beforeGui(RenderGuiEvent.Pre event) {
+            GL11.glFrontFace(GL11.GL_CCW);
+        }
+
+        @SubscribeEvent
+        public static void afterFrame(TickEvent.RenderTickEvent event) {
+            if (event.phase == TickEvent.Phase.END) GL11.glFrontFace(GL11.GL_CCW);
         }
 
         @SubscribeEvent
@@ -252,11 +290,14 @@ public class SomaliGuns {
             x = y = sentX = sentY = 0;
             free = false;
             VISIBLE.clear();
+            SWAPPED.clear();
         }
     }
 
     // Модель игрока, у которой руки поднимаются в режиме стрельбы
     private static class SomaliModel extends PlayerModel<AbstractClientPlayer> {
+        private float side, up;
+
         SomaliModel(ModelPart root, boolean slim) {
             super(root, slim);
         }
@@ -265,27 +306,64 @@ public class SomaliGuns {
         public void setupAnim(AbstractClientPlayer player, float swing, float swingAmount,
                               float age, float headYaw, float headPitch) {
             super.setupAnim(player, swing, swingAmount, age, headYaw, headPitch);
+            side = 0;
+            up = 0;
             Vec2 pose = VISIBLE.get(player.getUUID());
             if (pose == null || (pose.x == 0 && pose.y == 0) || !isTaczGun(player.getMainHandItem())) return;
 
             // Руки смотрят вперёд, чтобы ствол не задирался в небо
             float xRot = -Mth.HALF_PI + head.xRot;
             rightArm.xRot = xRot;
-            rightArm.yRot = head.yRot - 0.1f;
+            boolean leftMain = player.getMainArm() == HumanoidArm.LEFT;
+            rightArm.yRot = head.yRot + (leftMain ? -0.5f : -0.1f);
             rightArm.zRot = 0;
             leftArm.xRot = xRot;
-            leftArm.yRot = head.yRot + 0.5f;
+            leftArm.yRot = head.yRot + (leftMain ? 0.1f : 0.5f);
             leftArm.zRot = 0;
 
             // Сам вынос: двигаем плечи (в пикселях модели, 16 = 1 блок)
-            float up = pose.y * 10f;
-            float side = -pose.x * 9f;
+            up = pose.y * 9f;
+            side = -pose.x * 8f;
             rightArm.y -= up;
             leftArm.y -= up;
             rightArm.x += side;
             leftArm.x += side;
             rightSleeve.copyFrom(rightArm);
             leftSleeve.copyFrom(leftArm);
+        }
+
+        @Override
+        public void renderToBuffer(PoseStack pose, VertexConsumer buffer, int light, int overlay,
+                                   float r, float g, float b, float a) {
+            super.renderToBuffer(pose, buffer, light, overlay, r, g, b, a);
+            if (side == 0 && up == 0) return;
+            drawBridge(rightArm, rightSleeve, pose, buffer, light, overlay, r, g, b, a);
+            drawBridge(leftArm, leftSleeve, pose, buffer, light, overlay, r, g, b, a);
+        }
+
+        // Временно превращаем руку в отрезок от настоящего плеча до смещённого
+        private void drawBridge(ModelPart arm, ModelPart sleeve, PoseStack pose, VertexConsumer buffer,
+                                int light, int overlay, float r, float g, float b, float a) {
+            float x = arm.x, y = arm.y, xRot = arm.xRot, yRot = arm.yRot, zRot = arm.zRot;
+            arm.x = x - side;
+            arm.y = y + up;
+            arm.xRot = 0;
+            arm.yRot = 0;
+            arm.zRot = (float) Mth.atan2(-side, -up);
+            arm.yScale = (Mth.sqrt(side * side + up * up) + 2f) / 12f;
+            sleeve.copyFrom(arm);
+            sleeve.yScale = arm.yScale;
+            arm.render(pose, buffer, light, overlay, r, g, b, a);
+            sleeve.render(pose, buffer, light, overlay, r, g, b, a);
+
+            arm.x = x;
+            arm.y = y;
+            arm.xRot = xRot;
+            arm.yRot = yRot;
+            arm.zRot = zRot;
+            arm.yScale = 1f;
+            sleeve.copyFrom(arm);
+            sleeve.yScale = 1f;
         }
     }
 
