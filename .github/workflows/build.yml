@@ -1,0 +1,29 @@
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  jar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Build
+        run: |
+          V=1.20.1-47.4.0
+          curl -fL -o mdk.zip https://maven.minecraftforge.net/net/minecraftforge/forge/$V/forge-$V-mdk.zip
+          unzip -q mdk.zip -d mdk
+          cd mdk
+          rm -rf src/main/java/com/example
+          mkdir -p src/main/java/com/example/somaliguns
+          cp ../SomaliGuns.java src/main/java/com/example/somaliguns/
+          sed -i 's/^mod_id=.*/mod_id=somaliguns/; s/^mod_name=.*/mod_name=Somali Guns/; s/^mod_group_id=.*/mod_group_id=com.example.somaliguns/' gradle.properties
+          printf '\n[[dependencies.somaliguns]]\n    modId="tacz"\n    mandatory=true\n    versionRange="[1.1,)"\n    ordering="AFTER"\n    side="BOTH"\n' >> src/main/resources/META-INF/mods.toml
+          chmod +x gradlew
+          ./gradlew build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: somaliguns
+          path: mdk/build/libs/*.jar
