@@ -3,21 +3,24 @@ package com.example.somaliguns;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.EntityModel;
 import net.minecraft.client.model.PlayerModel;
 import net.minecraft.client.model.geom.ModelLayers;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.player.AbstractClientPlayer;
-import net.minecraft.client.renderer.entity.LivingEntityRenderer;
-import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.entity.LivingEntityRenderer;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -27,7 +30,10 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.EntityRenderersEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
+import net.minecraftforge.client.event.RenderGuiOverlayEvent;
 import net.minecraftforge.client.event.RenderHandEvent;
+import net.minecraftforge.client.event.ViewportEvent;
+import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
@@ -52,26 +58,65 @@ import java.util.function.Supplier;
 public class SomaliGuns {
     public static final String MODID = "somaliguns";
 
-    // Настройки
-    private static final double SPREAD = 0.12;     // разброс: больше = хуже точность
-    private static final double MUZZLE_UP = 0.7;   // максимальный вынос вверх, в блоках
-    private static final double MUZZLE_SIDE = 1.0; // максимальный вынос вбок, в блоках
-    private static final float MOUSE_RANGE = 30f;  // градусов движения мыши до крайнего положения
+    // ===== Настройки =====
+    private static final float MUZZLE_UP = 0.7f;        // вынос вверх, блоков
+    private static final float MUZZLE_SIDE = 1.0f;      // вынос вбок, блоков
+    private static final float MOUSE_RANGE = 30f;       // градусов мыши до края
+    private static final double SPREAD_BASE = 0.035;    // разброс в центре
+    private static final double SPREAD_SIDE = 0.05;     // добавка за увод вбок
+    private static final double SPREAD_UP = 0.03;       // добавка за подъём
+    private static final double SPEED_PENALTY = -0.5;   // -50% к скорости
+    private static final int TIRED_FROM = 160;          // дрожь с 8-й секунды
+    private static final int TIRED_FULL = 240;          // максимум на 12-й
+    private static final float RECOIL_UP = 1.3f;        // подброс за выстрел, градусов
+    private static final float RECOIL_SIDE = 0.7f;      // увод вбок за выстрел, градусов
+
+    private static final UUID SLOW_ID = UUID.fromString("5b0f6c1e-9a4d-4f2b-8c3a-1d2e3f4a5b6c");
 
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-            new ResourceLocation(MODID, "main"), () -> "3", "3"::equals, "3"::equals);
+            new ResourceLocation(MODID, "main"), () -> "4", "4"::equals, "4"::equals);
 
-    // Положение рук каждого игрока (на сервере): x = вбок, y = вверх
-    private static final Map<UUID, Vec3> ACTIVE = new HashMap<>();
+    // Положение оружия игрока
+    public record Hold(float x, float y, float climb, float drift, float strength, int variant) {
+        static final Hold NONE = new Hold(0, 0, 0, 0, 0, 0);
 
-    // Положение рук всех игроков, которых видит клиент
-    private static final Map<UUID, Vec3> VISIBLE = new HashMap<>();
+        void write(FriendlyByteBuf buf) {
+            buf.writeFloat(x);
+            buf.writeFloat(y);
+            buf.writeFloat(climb);
+            buf.writeFloat(drift);
+            buf.writeFloat(strength);
+            buf.writeByte(variant);
+        }
+
+        static Hold read(FriendlyByteBuf buf) {
+            return new Hold(buf.readFloat(), buf.readFloat(), buf.readFloat(),
+                    buf.readFloat(), buf.readFloat(), buf.readByte());
+        }
+
+        // Сервер не доверяет значениям клиента
+        Hold clamped() {
+            return new Hold(safe(x, -1, 1), safe(y, 0, 1), safe(climb, -10, 25),
+                    safe(drift, -15, 15), safe(strength, 0, 1), Mth.clamp(variant, 0, 2));
+        }
+
+        private static float safe(float v, float min, float max) {
+            return Float.isFinite(v) ? Mth.clamp(v, min, max) : 0;
+        }
+    }
+
+    private static final Map<UUID, Hold> ACTIVE = new HashMap<>();      // сервер
+    private static final Map<UUID, Long> LAST_SHOT = new HashMap<>();   // сервер
+    private static final Map<UUID, Hold> VISIBLE = new HashMap<>();     // клиент
+    private static final Map<UUID, Integer> SHOTS = new HashMap<>();    // клиент
 
     public SomaliGuns() {
-        CHANNEL.registerMessage(1, SyncPacket.class,
-                SyncPacket::encode, SyncPacket::decode, SyncPacket::handle);
         CHANNEL.registerMessage(0, PosePacket.class,
                 PosePacket::encode, PosePacket::decode, PosePacket::handle);
+        CHANNEL.registerMessage(1, SyncPacket.class,
+                SyncPacket::encode, SyncPacket::decode, SyncPacket::handle);
+        CHANNEL.registerMessage(2, ShotPacket.class,
+                ShotPacket::encode, ShotPacket::decode, ShotPacket::handle);
     }
 
     private static boolean isTaczGun(ItemStack stack) {
@@ -79,119 +124,171 @@ public class SomaliGuns {
         return id != null && id.toString().equals("tacz:modern_kinetic_gun");
     }
 
-    // Наклон автомата в градусах (плюс = влево, минус = вправо).
-    // Используется и от первого, и от третьего лица.
-    private static float tilt(double x, double y, int variant, boolean crouching) {
-        float base = variant * 25f; // 0, 25 или 50
-        // Вправо переворачиваем при уводе вправо. Shift делает это и в центре, но не слева.
-        float toRight = crouching
-                ? Mth.clamp((float) (x + 0.2) * 5f, 0f, 1f)
-                : Mth.clamp((float) x * 3f, 0f, 1f);
-        // Наклон нарастает плавно, пока руки выдвигаются
-        float strength = Mth.clamp((float) (Math.abs(x) + y) * 3f, 0f, 1f);
-        return Mth.lerp(toRight, base, -Math.max(base, 35f)) * strength;
+    private static boolean isPistol(ItemStack stack) {
+        return gunNameHas(stack, "glock", "deagle", "m1911", "b93r", "cz75", "p320");
     }
 
-    public record PosePacket(float x, float y, int variant) {
+    // Вес: чем больше, тем медленнее поворот и сильнее дрожь
+    private static float weight(ItemStack stack) {
+        if (isPistol(stack)) return 0.6f;
+        if (gunNameHas(stack, "m249", "rpk", "pkm", "minigun", "m95", "ai_awp", "rpg")) return 1.8f;
+        return 1.2f;
+    }
+
+    private static boolean gunNameHas(ItemStack stack, String... names) {
+        if (stack.getTag() == null) return false;
+        String id = stack.getTag().getString("GunId");
+        for (String name : names) {
+            if (id.contains(name)) return true;
+        }
+        return false;
+    }
+
+    // Наклон автомата в градусах (плюс = влево, минус = вправо)
+    private static float tilt(Hold hold, boolean crouching) {
+        float base = hold.variant() * 25f;
+        float toRight = crouching
+                ? Mth.clamp((hold.x() + 0.2f) * 5f, 0f, 1f)
+                : Mth.clamp(hold.x() * 3f, 0f, 1f);
+        float amount = Mth.clamp((Math.abs(hold.x()) + hold.y()) * 3f, 0f, 1f);
+        return Mth.lerp(toRight, base, -Math.max(base, 35f)) * amount * hold.strength();
+    }
+
+    // ===== Пакеты =====
+    public record PosePacket(Hold hold) {
         static void encode(PosePacket p, FriendlyByteBuf buf) {
-            buf.writeFloat(p.x);
-            buf.writeFloat(p.y);
-            buf.writeByte(p.variant);
+            p.hold.write(buf);
         }
 
         static PosePacket decode(FriendlyByteBuf buf) {
-            return new PosePacket(buf.readFloat(), buf.readFloat(), buf.readByte());
+            return new PosePacket(Hold.read(buf));
         }
 
         static void handle(PosePacket p, Supplier<NetworkEvent.Context> ctx) {
             ctx.get().enqueueWork(() -> {
                 ServerPlayer player = ctx.get().getSender();
-                if (player == null || !Float.isFinite(p.x) || !Float.isFinite(p.y)) return;
-                // Ограничиваем значения, чтобы клиент не мог вынести ствол дальше
-                Vec3 pose = new Vec3(Mth.clamp(p.x, -1f, 1f), Mth.clamp(p.y, 0f, 1f), Mth.clamp(p.variant, 0, 2));
-                if (pose.x == 0 && pose.y == 0) ACTIVE.remove(player.getUUID());
-                else ACTIVE.put(player.getUUID(), pose);
-                // Сообщаем всем, кто видит этого игрока
+                if (player == null) return;
+                Hold hold = p.hold.clamped();
+                if (hold.strength() <= 0) ACTIVE.remove(player.getUUID());
+                else ACTIVE.put(player.getUUID(), hold);
+                setSlowed(player, hold.strength() > 0.5f);
                 CHANNEL.send(PacketDistributor.TRACKING_ENTITY.with(() -> player),
-                        new SyncPacket(player.getUUID(), (float) pose.x, (float) pose.y, (int) pose.z));
+                        new SyncPacket(player.getUUID(), hold));
             });
             ctx.get().setPacketHandled(true);
         }
     }
 
-    public record SyncPacket(UUID id, float x, float y, int variant) {
+    public record SyncPacket(UUID id, Hold hold) {
         static void encode(SyncPacket p, FriendlyByteBuf buf) {
             buf.writeUUID(p.id);
-            buf.writeFloat(p.x);
-            buf.writeFloat(p.y);
-            buf.writeByte(p.variant);
+            p.hold.write(buf);
         }
 
         static SyncPacket decode(FriendlyByteBuf buf) {
-            return new SyncPacket(buf.readUUID(), buf.readFloat(), buf.readFloat(), buf.readByte());
+            return new SyncPacket(buf.readUUID(), Hold.read(buf));
         }
 
         static void handle(SyncPacket p, Supplier<NetworkEvent.Context> ctx) {
-            ctx.get().enqueueWork(() -> VISIBLE.put(p.id, new Vec3(p.x, p.y, p.variant)));
+            ctx.get().enqueueWork(() -> VISIBLE.put(p.id, p.hold));
             ctx.get().setPacketHandled(true);
         }
     }
 
-    @Mod.EventBusSubscriber(modid = MODID)
-    public static class ServerEvents {
-        // Игрок появился в поле зрения: передаём его текущую позу
-        @SubscribeEvent
-        public static void onStartTracking(PlayerEvent.StartTracking event) {
-            if (!(event.getTarget() instanceof ServerPlayer target)
-                    || !(event.getEntity() instanceof ServerPlayer viewer)) return;
-            Vec3 pose = ACTIVE.getOrDefault(target.getUUID(), Vec3.ZERO);
-            CHANNEL.send(PacketDistributor.PLAYER.with(() -> viewer),
-                    new SyncPacket(target.getUUID(), (float) pose.x, (float) pose.y, (int) pose.z));
+    public record ShotPacket(UUID id) {
+        static void encode(ShotPacket p, FriendlyByteBuf buf) {
+            buf.writeUUID(p.id);
         }
 
+        static ShotPacket decode(FriendlyByteBuf buf) {
+            return new ShotPacket(buf.readUUID());
+        }
+
+        static void handle(ShotPacket p, Supplier<NetworkEvent.Context> ctx) {
+            ctx.get().enqueueWork(() -> SHOTS.merge(p.id, 1, Integer::sum));
+            ctx.get().setPacketHandled(true);
+        }
+    }
+
+    private static void setSlowed(ServerPlayer player, boolean slowed) {
+        AttributeInstance speed = player.getAttribute(Attributes.MOVEMENT_SPEED);
+        if (speed == null) return;
+        boolean has = speed.getModifier(SLOW_ID) != null;
+        if (slowed && !has) {
+            speed.addTransientModifier(new AttributeModifier(SLOW_ID, "somaliguns",
+                    SPEED_PENALTY, AttributeModifier.Operation.MULTIPLY_TOTAL));
+        } else if (!slowed && has) {
+            speed.removeModifier(SLOW_ID);
+        }
+    }
+
+    // ===== Сервер =====
+    @Mod.EventBusSubscriber(modid = MODID)
+    public static class ServerEvents {
         @SubscribeEvent
         public static void onBullet(EntityJoinLevelEvent event) {
             if (event.getLevel().isClientSide || event.loadedFromDisk()) return;
             if (!(event.getEntity() instanceof Projectile bullet)) return;
             if (!(bullet.getOwner() instanceof ServerPlayer player)) return;
-            Vec3 pose = ACTIVE.get(player.getUUID());
-            if (pose == null) return;
-
+            Hold hold = ACTIVE.get(player.getUUID());
+            if (hold == null) return;
             ResourceLocation id = ForgeRegistries.ENTITY_TYPES.getKey(bullet.getType());
             if (id == null || !id.getNamespace().equals("tacz")) return;
 
-            // Выносим точку вылета, если путь к ней не перекрыт блоком
+            // Дульный срез: смещён от глаз туда же, куда вынесено оружие
             float yaw = player.getYRot() * Mth.DEG_TO_RAD;
             Vec3 right = new Vec3(-Mth.cos(yaw), 0, -Mth.sin(yaw));
             Vec3 from = bullet.position();
-            Vec3 to = from.add(right.scale(pose.x * MUZZLE_SIDE)).add(0, pose.y * MUZZLE_UP, 0);
+            Vec3 to = from.add(right.scale(hold.x() * MUZZLE_SIDE)).add(0, hold.y() * MUZZLE_UP, 0);
             HitResult hit = event.getLevel().clip(new ClipContext(
                     from, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bullet));
             if (hit.getType() == HitResult.Type.MISS) bullet.setPos(to);
 
-            // Разброс, скорость пули не меняется
+            // Пуля летит туда, куда смотрит ствол, плюс разброс
             Vec3 velocity = bullet.getDeltaMovement();
+            Vec3 dir = velocity.normalize();
+            float pitch = (float) (Math.asin(Mth.clamp(-dir.y, -1.0, 1.0)) * Mth.RAD_TO_DEG);
+            float heading = (float) (Math.atan2(-dir.x, dir.z) * Mth.RAD_TO_DEG);
+            Vec3 aimed = Vec3.directionFromRotation(pitch - hold.climb(), heading + hold.drift());
+
+            double side = Math.abs(hold.x());
+            double spread = (SPREAD_BASE + side * SPREAD_SIDE + hold.y() * SPREAD_UP) * hold.strength();
             RandomSource r = player.getRandom();
-            Vec3 direction = velocity.normalize().add(
-                    r.nextGaussian() * SPREAD,
-                    r.nextGaussian() * SPREAD,
-                    r.nextGaussian() * SPREAD).normalize();
-            bullet.setDeltaMovement(direction.scale(velocity.length()));
+            Vec3 result = aimed.add(
+                    r.nextGaussian() * spread,
+                    r.nextGaussian() * spread * (1 + side),
+                    r.nextGaussian() * spread).normalize();
+            bullet.setDeltaMovement(result.scale(velocity.length()));
+
+            // Один сигнал отдачи на выстрел (у дробовика пуль много)
+            long now = player.level().getGameTime();
+            Long last = LAST_SHOT.put(player.getUUID(), now);
+            if (last == null || last != now) {
+                CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new ShotPacket(player.getUUID()));
+            }
+        }
+
+        @SubscribeEvent
+        public static void onStartTracking(PlayerEvent.StartTracking event) {
+            if (!(event.getTarget() instanceof ServerPlayer target)
+                    || !(event.getEntity() instanceof ServerPlayer viewer)) return;
+            CHANNEL.send(PacketDistributor.PLAYER.with(() -> viewer), new SyncPacket(
+                    target.getUUID(), ACTIVE.getOrDefault(target.getUUID(), Hold.NONE)));
         }
 
         @SubscribeEvent
         public static void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
             ACTIVE.remove(event.getEntity().getUUID());
+            LAST_SHOT.remove(event.getEntity().getUUID());
+            if (event.getEntity() instanceof ServerPlayer player) setSlowed(player, false);
         }
     }
 
+    // ===== Клиент =====
     @Mod.EventBusSubscriber(modid = MODID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.MOD)
     public static class ClientSetup {
-        static final KeyMapping FREE = key("Свободные руки (мышь)", GLFW.GLFW_KEY_LEFT_ALT);
-
-        private static KeyMapping key(String name, int code) {
-            return new KeyMapping(name, InputConstants.Type.KEYSYM, code, "Somali Guns");
-        }
+        static final KeyMapping FREE = new KeyMapping("Свободные руки (мышь)",
+                InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_ALT, "Somali Guns");
 
         @SubscribeEvent
         public static void registerKeys(RegisterKeyMappingsEvent event) {
@@ -201,36 +298,52 @@ public class SomaliGuns {
 
     @Mod.EventBusSubscriber(modid = MODID, value = Dist.CLIENT)
     public static class ClientEvents {
-        private static float x, y, sentX, sentY;
-        private static int variant;
-        private static boolean free;
+        private static boolean free, reloadLock;
         private static float lockYaw, lockPitch;
+        private static float targetX, targetY;           // куда тянет мышь
+        private static float x, y, strength;             // где руки сейчас (с инерцией)
+        private static float kickUp, kickSide;           // отдача
+        private static float shake;                      // тряска камеры
+        private static int variant, heldTicks;
+        private static Hold previous = Hold.NONE, current = Hold.NONE, sent = Hold.NONE;
 
         private static boolean holdingGun() {
             LocalPlayer player = Minecraft.getInstance().player;
             return player != null && isTaczGun(player.getMainHandItem());
         }
 
-        // Свободный режим: мышь двигает руки, а камера стоит на месте
+        private static boolean reloadPressed() {
+            for (KeyMapping key : Minecraft.getInstance().options.keyMappings) {
+                String name = key.getName();
+                if (name.contains("tacz") && name.contains("reload") && key.isDown()) return true;
+            }
+            return false;
+        }
+
+        // Мышь двигает оружие, камера стоит
         @SubscribeEvent
         public static void onFrame(TickEvent.RenderTickEvent event) {
             if (event.phase != TickEvent.Phase.START) return;
             Minecraft mc = Minecraft.getInstance();
             LocalPlayer player = mc.player;
-            if (player == null || mc.screen != null || !holdingGun() || !ClientSetup.FREE.isDown()) {
+            boolean keyDown = ClientSetup.FREE.isDown();
+            if (!keyDown) reloadLock = false;
+            if (free && reloadPressed()) reloadLock = true;  // перезарядка только с опущенными руками
+            if (player == null || mc.screen != null || !holdingGun() || !keyDown || reloadLock) {
                 free = false;
                 return;
             }
             if (!free) {
                 free = true;
-                // Каждое нажатие Alt выбирает другую позу
                 variant = (variant + 1 + player.getRandom().nextInt(2)) % 3;
                 lockYaw = player.getYRot();
                 lockPitch = player.getXRot();
+                targetX = 0;
+                targetY = 0;
                 return;
             }
-            x = Mth.clamp(x + Mth.wrapDegrees(player.getYRot() - lockYaw) / MOUSE_RANGE, -1f, 1f);
-            y = Mth.clamp(y - (player.getXRot() - lockPitch) / MOUSE_RANGE, 0f, 1f);
+            targetX = Mth.clamp(targetX + Mth.wrapDegrees(player.getYRot() - lockYaw) / MOUSE_RANGE, -1f, 1f);
+            targetY = Mth.clamp(targetY - (player.getXRot() - lockPitch) / MOUSE_RANGE, 0f, 1f);
             player.setYRot(lockYaw);
             player.setXRot(lockPitch);
             player.yRotO = lockYaw;
@@ -239,52 +352,127 @@ public class SomaliGuns {
 
         @SubscribeEvent
         public static void onTick(TickEvent.ClientTickEvent event) {
-            if (event.phase != TickEvent.Phase.END) return;
+            if (event.phase != TickEvent.Phase.END || Minecraft.getInstance().isPaused()) return;
             LocalPlayer player = Minecraft.getInstance().player;
             if (player == null) return;
-            VISIBLE.put(player.getUUID(), new Vec3(x, y, variant));
+            ItemStack gun = player.getMainHandItem();
+            int shots = SHOTS.getOrDefault(player.getUUID(), 0);
+            SHOTS.clear();
+            previous = current;
 
-            if (!holdingGun()) {
-                x = 0;
-                y = 0;
-            } else if (!free) {
-                // Alt отпущен: руки плавно возвращаются
-                x = Mth.approach(x, 0, 0.25f);
-                y = Mth.approach(y, 0, 0.25f);
+            if (!isTaczGun(gun)) {
+                x = y = strength = kickUp = kickSide = shake = 0;
+                heldTicks = 0;
+            } else {
+                float weight = weight(gun);
+                if (!free) {
+                    targetX = 0;
+                    targetY = 0;
+                }
+                // Инерция: тяжёлое оружие догоняет мышь медленнее
+                float follow = Mth.clamp(0.4f / weight, 0.1f, 0.8f);
+                x += (targetX - x) * follow;
+                y += (targetY - y) * follow;
+                strength = Mth.approach(strength, free ? 1f : 0f, 0.2f / weight);
+                if (strength == 0) x = y = 0;
+
+                if (strength > 0 && shots > 0) {
+                    float power = weight < 1 ? 1.3f : weight;
+                    kickUp = Math.min(kickUp + RECOIL_UP * power, 20f);
+                    kickSide = Mth.clamp(kickSide
+                            + (player.getRandom().nextFloat() - 0.35f) * RECOIL_SIDE * 2 * power, -12f, 12f);
+                    shake = 1f;
+                    // Часть подброса остаётся: ствол надо опускать мышью
+                    targetY = Math.min(targetY + 0.03f * power, 1f);
+                }
+                kickUp *= 0.85f;
+                kickSide *= 0.9f;
+                shake *= 0.6f;
+
+                // Усталость рук
+                if (free) heldTicks = Math.min(heldTicks + 1, TIRED_FULL);
+                else heldTicks = Math.max(heldTicks - 3, 0);
+                if (player.isSprinting() && strength > 0) player.setSprinting(false);
             }
 
-            if (x != sentX || y != sentY) {
-                sentX = x;
-                sentY = y;
-                CHANNEL.sendToServer(new PosePacket(x, y, variant));
+            float tired = Mth.clamp((heldTicks - TIRED_FROM) / (float) (TIRED_FULL - TIRED_FROM), 0f, 1f);
+            float amplitude = tired * weight(gun) * 1.6f;
+            float t = player.tickCount;
+            float climb = (kickUp + (Mth.sin(t * 0.9f) + Mth.sin(t * 2.3f) * 0.5f) * amplitude) * strength;
+            float drift = (kickSide + (Mth.cos(t * 0.7f) + Mth.sin(t * 1.9f) * 0.5f) * amplitude) * strength;
+
+            current = strength == 0 ? Hold.NONE : new Hold(x, y, climb, drift, strength, variant);
+            VISIBLE.put(player.getUUID(), current);
+            if (!current.equals(sent)) {
+                sent = current;
+                CHANNEL.sendToServer(new PosePacket(current));
             }
         }
 
-        // Смещаем оружие в виде от первого лица (раньше, чем его нарисует TaCZ)
+        // Плавное положение между тиками
+        private static Hold smooth(float partial) {
+            return new Hold(
+                    Mth.lerp(partial, previous.x(), current.x()),
+                    Mth.lerp(partial, previous.y(), current.y()),
+                    Mth.lerp(partial, previous.climb(), current.climb()),
+                    Mth.lerp(partial, previous.drift(), current.drift()),
+                    Mth.lerp(partial, previous.strength(), current.strength()),
+                    current.variant());
+        }
+
         @SubscribeEvent(priority = EventPriority.HIGHEST)
         public static void onRenderHand(RenderHandEvent event) {
             LocalPlayer player = Minecraft.getInstance().player;
-            if (!holdingGun() || (x == 0 && y == 0)) return;
+            if (!holdingGun()) return;
+            Hold hold = smooth(event.getPartialTick());
+            if (hold.strength() <= 0) return;
             PoseStack pose = event.getPoseStack();
-            pose.translate(x * 0.5, y * 0.35, 0.0);
+            pose.translate(hold.x() * 0.5, hold.y() * 0.35, 0.0);
 
-            pose.translate(0.4, -0.4, -0.6);
-            pose.mulPose(Axis.ZP.rotationDegrees(tilt(x, y, variant, player.isCrouching())));
-            pose.translate(-0.4, 0.4, 0.6);
+            // Центр вращения: у пистолета у кисти, у автомата ближе к плечу
+            boolean pistol = isPistol(player.getMainHandItem());
+            double px = pistol ? 0.4 : 0.35;
+            double py = pistol ? -0.4 : -0.45;
+            double pz = pistol ? -0.7 : -0.25;
+            pose.translate(px, py, pz);
+            pose.mulPose(Axis.YP.rotationDegrees(-hold.drift()));
+            pose.mulPose(Axis.XP.rotationDegrees(hold.climb()));
+            pose.mulPose(Axis.ZP.rotationDegrees(tilt(hold, player.isCrouching())));
+            pose.translate(-px, -py, -pz);
+        }
+
+        // Лёгкая тряска тела при выстреле
+        @SubscribeEvent
+        public static void onCamera(ViewportEvent.ComputeCameraAngles event) {
+            if (shake < 0.05f) return;
+            float wave = Mth.sin((float) (event.getPartialTick() * Math.PI * 2));
+            event.setRoll(event.getRoll() + wave * shake * 0.8f);
+            event.setPitch(event.getPitch() + wave * shake * 0.3f);
+        }
+
+        // Прицел в центре экрана скрыт: стреляем вслепую
+        @SubscribeEvent(priority = EventPriority.HIGHEST)
+        public static void onCrosshair(RenderGuiOverlayEvent.Pre event) {
+            if (current.strength() > 0 && event.getOverlay().id().equals(VanillaGuiOverlay.CROSSHAIR.id())) {
+                event.setCanceled(true);
+            }
         }
 
         @SubscribeEvent
         public static void onLeave(ClientPlayerNetworkEvent.LoggingOut event) {
-            x = y = sentX = sentY = 0;
-            free = false;
+            free = reloadLock = false;
+            x = y = strength = kickUp = kickSide = shake = 0;
+            heldTicks = 0;
+            previous = current = sent = Hold.NONE;
             VISIBLE.clear();
+            SHOTS.clear();
         }
     }
 
-    // Модель игрока с позами стрельбы. Руки всегда остаются у плеч.
+    // ===== Модель игрока (вид со стороны) =====
     private static class SomaliModel extends PlayerModel<AbstractClientPlayer> {
         private boolean posing;
-        private float aimPitch, aimYaw, roll; // куда должен смотреть ствол
+        private float aimPitch, aimYaw, roll;
 
         SomaliModel(ModelPart root, boolean slim) {
             super(root, slim);
@@ -295,40 +483,39 @@ public class SomaliGuns {
                               float age, float headYaw, float headPitch) {
             super.setupAnim(player, swing, swingAmount, age, headYaw, headPitch);
             posing = false;
-            Vec3 pose = VISIBLE.get(player.getUUID());
-            if (pose == null || (pose.x == 0 && pose.y == 0) || !isTaczGun(player.getMainHandItem())) return;
+            Hold hold = VISIBLE.get(player.getUUID());
+            if (hold == null || hold.strength() <= 0 || !isTaczGun(player.getMainHandItem())) return;
             posing = true;
-            roll = 0;
 
-            float aim = -Mth.HALF_PI + head.xRot;
-            float turn = head.yRot + (float) pose.x * 0.7f;
-            float raised = aim - (float) pose.y * 1.2f;
-            arm(rightArm, raised, turn - 0.15f);
-            arm(leftArm, raised, turn + 0.5f);
-            roll = -tilt(pose.x, pose.y, (int) pose.z, player.isCrouching()) * Mth.DEG_TO_RAD;
+            float s = hold.strength();
+            float aim = -Mth.HALF_PI + head.xRot - hold.climb() * Mth.DEG_TO_RAD;
+            float turn = head.yRot + hold.x() * 0.7f + hold.drift() * Mth.DEG_TO_RAD;
+            float raised = aim - hold.y() * 1.2f;
+            blend(rightArm, raised, turn - 0.15f, s);
+            blend(leftArm, raised, turn + 0.5f, s);
+            roll = -tilt(hold, player.isCrouching()) * Mth.DEG_TO_RAD;
             aimPitch = aim;
-            aimYaw = head.yRot;
+            aimYaw = head.yRot + hold.drift() * Mth.DEG_TO_RAD;
             rightSleeve.copyFrom(rightArm);
             leftSleeve.copyFrom(leftArm);
         }
 
-        private void arm(ModelPart part, float xRot, float yRot) {
-            part.xRot = xRot;
-            part.yRot = yRot;
-            part.zRot = 0;
+        private void blend(ModelPart part, float xRot, float yRot, float amount) {
+            part.xRot = Mth.lerp(amount, part.xRot, xRot);
+            part.yRot = Mth.lerp(amount, part.yRot, yRot);
+            part.zRot = Mth.lerp(amount, part.zRot, 0);
         }
 
-        // Вызывается перед отрисовкой предмета в руке: выравниваем автомат
+        // Ставим автомат по направлению ствола
         @Override
         public void translateToHand(HumanoidArm arm, PoseStack pose) {
             super.translateToHand(arm, pose);
             if (!posing || arm != HumanoidArm.RIGHT) return;
-            pose.translate(0, 0.625, 0);
-            // Отменяем весь поворот руки и ставим автомат по направлению взгляда
             Quaternionf fix = new Quaternionf()
                     .rotationZYX(rightArm.zRot, rightArm.yRot, rightArm.xRot)
                     .invert()
                     .mul(new Quaternionf().rotationZYX(0, aimYaw, aimPitch));
+            pose.translate(0, 0.625, 0);
             pose.mulPose(fix);
             pose.mulPose(Axis.YP.rotation(roll));
             pose.translate(0, -0.625, 0);
@@ -345,7 +532,6 @@ public class SomaliGuns {
                 boolean slim = skin.equals("slim");
                 SomaliModel model = new SomaliModel(event.getEntityModels().bakeLayer(
                         slim ? ModelLayers.PLAYER_SLIM : ModelLayers.PLAYER), slim);
-                // Ищем поле модели по типу, чтобы не зависеть от обфусцированных имён
                 for (Field field : LivingEntityRenderer.class.getDeclaredFields()) {
                     if (field.getType() != EntityModel.class) continue;
                     try {
