@@ -39,6 +39,7 @@ import net.minecraftforge.network.NetworkRegistry;
 import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 import net.minecraftforge.registries.ForgeRegistries;
+import org.joml.Quaternionf;
 import org.lwjgl.glfw.GLFW;
 
 import java.lang.reflect.Field;
@@ -271,7 +272,7 @@ public class SomaliGuns {
     // Модель игрока с позами стрельбы. Руки всегда остаются у плеч.
     private static class SomaliModel extends PlayerModel<AbstractClientPlayer> {
         private boolean posing;
-        private float level, roll; // поправки, чтобы ствол смотрел вперёд
+        private float aimPitch, aimYaw, roll; // куда должен смотреть ствол
 
         SomaliModel(ModelPart root, boolean slim) {
             super(root, slim);
@@ -289,7 +290,7 @@ public class SomaliGuns {
 
             int variant = (int) pose.z;
             float aim = -Mth.HALF_PI + head.xRot;
-            float turn = head.yRot + (float) pose.x * 1.2f;
+            float turn = head.yRot + (float) pose.x * 0.7f;
             boolean overhead = pose.y > 0.4;
 
             if (overhead && variant == 0) {          // двумя руками над головой
@@ -313,7 +314,8 @@ public class SomaliGuns {
                 arm(leftArm, -0.9f, turn + 0.6f);
                 roll = Mth.HALF_PI;
             }
-            level = aim - rightArm.xRot;
+            aimPitch = aim;
+            aimYaw = head.yRot;
             rightSleeve.copyFrom(rightArm);
             leftSleeve.copyFrom(leftArm);
         }
@@ -330,7 +332,12 @@ public class SomaliGuns {
             super.translateToHand(arm, pose);
             if (!posing || arm != HumanoidArm.RIGHT) return;
             pose.translate(0, 0.625, 0);
-            pose.mulPose(Axis.XP.rotation(level));
+            // Отменяем весь поворот руки и ставим автомат по направлению взгляда
+            Quaternionf fix = new Quaternionf()
+                    .rotationZYX(rightArm.zRot, rightArm.yRot, rightArm.xRot)
+                    .invert()
+                    .mul(new Quaternionf().rotationZYX(0, aimYaw, aimPitch));
+            pose.mulPose(fix);
             pose.mulPose(Axis.YP.rotation(roll));
             pose.translate(0, -0.625, 0);
         }
