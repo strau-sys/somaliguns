@@ -68,17 +68,18 @@ public class SomaliGuns {
     private static final double SPEED_PENALTY = -0.5;   // -50% к скорости
     private static final int TIRED_FROM = 160;          // дрожь с 8-й секунды
     private static final int TIRED_FULL = 240;          // максимум на 12-й
-    private static final float RECOIL_UP = 1.3f;        // подброс за выстрел, градусов
-    private static final float RECOIL_SIDE = 0.7f;      // увод вбок за выстрел, градусов
+    private static final float TILT = 30f;              // наклон при полном выносе
+    private static final float RECOIL_UP = 0.8f;        // подброс за выстрел, градусов
+    private static final float RECOIL_SIDE = 0.4f;      // увод вбок за выстрел, градусов
 
     private static final UUID SLOW_ID = UUID.fromString("5b0f6c1e-9a4d-4f2b-8c3a-1d2e3f4a5b6c");
 
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-            new ResourceLocation(MODID, "main"), () -> "4", "4"::equals, "4"::equals);
+            new ResourceLocation(MODID, "main"), () -> "5", "5"::equals, "5"::equals);
 
     // Положение оружия игрока
-    public record Hold(float x, float y, float climb, float drift, float strength, int variant) {
-        static final Hold NONE = new Hold(0, 0, 0, 0, 0, 0);
+    public record Hold(float x, float y, float climb, float drift, float strength) {
+        static final Hold NONE = new Hold(0, 0, 0, 0, 0);
 
         void write(FriendlyByteBuf buf) {
             buf.writeFloat(x);
@@ -86,18 +87,17 @@ public class SomaliGuns {
             buf.writeFloat(climb);
             buf.writeFloat(drift);
             buf.writeFloat(strength);
-            buf.writeByte(variant);
         }
 
         static Hold read(FriendlyByteBuf buf) {
             return new Hold(buf.readFloat(), buf.readFloat(), buf.readFloat(),
-                    buf.readFloat(), buf.readFloat(), buf.readByte());
+                    buf.readFloat(), buf.readFloat());
         }
 
         // Сервер не доверяет значениям клиента
         Hold clamped() {
             return new Hold(safe(x, -1, 1), safe(y, 0, 1), safe(climb, -10, 25),
-                    safe(drift, -15, 15), safe(strength, 0, 1), Mth.clamp(variant, 0, 2));
+                    safe(drift, -15, 15), safe(strength, 0, 1));
         }
 
         private static float safe(float v, float min, float max) {
@@ -144,14 +144,12 @@ public class SomaliGuns {
         return false;
     }
 
-    // Наклон автомата в градусах (плюс = влево, минус = вправо)
+    // Наклон автомата в градусах в ту сторону, куда его выносят (плюс = влево)
     private static float tilt(Hold hold, boolean crouching) {
-        float base = hold.variant() * 25f;
-        float toRight = crouching
-                ? Mth.clamp((hold.x() + 0.2f) * 5f, 0f, 1f)
-                : Mth.clamp(hold.x() * 3f, 0f, 1f);
-        float amount = Mth.clamp((Math.abs(hold.x()) + hold.y()) * 3f, 0f, 1f);
-        return Mth.lerp(toRight, base, -Math.max(base, 35f)) * amount * hold.strength();
+        float side = hold.x();
+        // С Shift в центре автомат наклонён вправо
+        if (crouching && side > -0.2f) side = Math.max(side, Mth.clamp((side + 0.2f) * 5f, 0f, 1f));
+        return -side * TILT * hold.strength();
     }
 
     // ===== Пакеты =====
@@ -304,7 +302,7 @@ public class SomaliGuns {
         private static float x, y, strength;             // где руки сейчас (с инерцией)
         private static float kickUp, kickSide;           // отдача
         private static float shake;                      // тряска камеры
-        private static int variant, heldTicks;
+        private static int heldTicks;
         private static Hold previous = Hold.NONE, current = Hold.NONE, sent = Hold.NONE;
 
         private static boolean holdingGun() {
@@ -335,7 +333,6 @@ public class SomaliGuns {
             }
             if (!free) {
                 free = true;
-                variant = (variant + 1 + player.getRandom().nextInt(2)) % 3;
                 lockYaw = player.getYRot();
                 lockPitch = player.getXRot();
                 targetX = 0;
@@ -396,12 +393,12 @@ public class SomaliGuns {
             }
 
             float tired = Mth.clamp((heldTicks - TIRED_FROM) / (float) (TIRED_FULL - TIRED_FROM), 0f, 1f);
-            float amplitude = tired * weight(gun) * 1.6f;
+            float amplitude = tired * weight(gun) * 0.5f;
             float t = player.tickCount;
             float climb = (kickUp + (Mth.sin(t * 0.9f) + Mth.sin(t * 2.3f) * 0.5f) * amplitude) * strength;
             float drift = (kickSide + (Mth.cos(t * 0.7f) + Mth.sin(t * 1.9f) * 0.5f) * amplitude) * strength;
 
-            current = strength == 0 ? Hold.NONE : new Hold(x, y, climb, drift, strength, variant);
+            current = strength == 0 ? Hold.NONE : new Hold(x, y, climb, drift, strength);
             VISIBLE.put(player.getUUID(), current);
             if (!current.equals(sent)) {
                 sent = current;
@@ -416,8 +413,7 @@ public class SomaliGuns {
                     Mth.lerp(partial, previous.y(), current.y()),
                     Mth.lerp(partial, previous.climb(), current.climb()),
                     Mth.lerp(partial, previous.drift(), current.drift()),
-                    Mth.lerp(partial, previous.strength(), current.strength()),
-                    current.variant());
+                    Mth.lerp(partial, previous.strength(), current.strength()));
         }
 
         @SubscribeEvent(priority = EventPriority.HIGHEST)
@@ -446,8 +442,8 @@ public class SomaliGuns {
         public static void onCamera(ViewportEvent.ComputeCameraAngles event) {
             if (shake < 0.05f) return;
             float wave = Mth.sin((float) (event.getPartialTick() * Math.PI * 2));
-            event.setRoll(event.getRoll() + wave * shake * 0.8f);
-            event.setPitch(event.getPitch() + wave * shake * 0.3f);
+            event.setRoll(event.getRoll() + wave * shake * 0.3f);
+            event.setPitch(event.getPitch() + wave * shake * 0.1f);
         }
 
         // Прицел в центре экрана скрыт: стреляем вслепую
@@ -471,7 +467,7 @@ public class SomaliGuns {
 
     // ===== Модель игрока (вид со стороны) =====
     private static class SomaliModel extends PlayerModel<AbstractClientPlayer> {
-        private boolean posing;
+        private boolean posing, leftHanded;
         private float aimPitch, aimYaw, roll;
 
         SomaliModel(ModelPart root, boolean slim) {
@@ -491,8 +487,9 @@ public class SomaliGuns {
             float aim = -Mth.HALF_PI + head.xRot - hold.climb() * Mth.DEG_TO_RAD;
             float turn = head.yRot + hold.x() * 0.7f + hold.drift() * Mth.DEG_TO_RAD;
             float raised = aim - hold.y() * 1.2f;
-            blend(rightArm, raised, turn - 0.15f, s);
-            blend(leftArm, raised, turn + 0.5f, s);
+            leftHanded = hold.x() < -0.15f;
+            blend(rightArm, raised, turn - (leftHanded ? 0.5f : 0.15f), s);
+            blend(leftArm, raised, turn + (leftHanded ? 0.15f : 0.5f), s);
             roll = -tilt(hold, player.isCrouching()) * Mth.DEG_TO_RAD;
             aimPitch = aim;
             aimYaw = head.yRot + hold.drift() * Mth.DEG_TO_RAD;
@@ -509,10 +506,15 @@ public class SomaliGuns {
         // Ставим автомат по направлению ствола
         @Override
         public void translateToHand(HumanoidArm arm, PoseStack pose) {
-            super.translateToHand(arm, pose);
-            if (!posing || arm != HumanoidArm.RIGHT) return;
+            if (!posing || arm != HumanoidArm.RIGHT) {
+                super.translateToHand(arm, pose);
+                return;
+            }
+            // Предмет остаётся "правым" для TaCZ, но рисуется у левой кисти
+            super.translateToHand(leftHanded ? HumanoidArm.LEFT : HumanoidArm.RIGHT, pose);
+            ModelPart holder = leftHanded ? leftArm : rightArm;
             Quaternionf fix = new Quaternionf()
-                    .rotationZYX(rightArm.zRot, rightArm.yRot, rightArm.xRot)
+                    .rotationZYX(holder.zRot, holder.yRot, holder.xRot)
                     .invert()
                     .mul(new Quaternionf().rotationZYX(0, aimYaw, aimPitch));
             pose.translate(0, 0.625, 0);
