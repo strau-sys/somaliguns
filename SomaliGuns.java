@@ -255,7 +255,7 @@ public class SomaliGuns {
                 // Наклоняем автомат набок в некоторых позах
                 if (variant == 2 && (x != 0 || y != 0)) {
                     event.getPoseStack().translate(0.4, -0.4, -0.6);
-                    event.getPoseStack().// в центре и слева наклон влево, при уводе вправо переворачиваем
+                    // в центре и слева наклон влево, при уводе вправо переворачиваем
                     float tilt = 35f - 70f * Mth.clamp(x * 3f, 0f, 1f);
                     event.getPoseStack().mulPose(Axis.ZP.rotationDegrees(tilt));
                     event.getPoseStack().translate(-0.4, 0.4, 0.6);
