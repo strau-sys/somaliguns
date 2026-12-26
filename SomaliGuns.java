@@ -81,10 +81,15 @@ public class SomaliGuns {
 
     // Наклон автомата в градусах (плюс = влево, минус = вправо).
     // Используется и от первого, и от третьего лица.
-    private static float tilt(double x, int variant, boolean crouching) {
-        float base = variant * 35f; // 0, 35 или 70
-        float toRight = crouching ? 1f : Mth.clamp((float) x * 3f, 0f, 1f);
-        return Mth.lerp(toRight, base, -Math.max(base, 35f));
+    private static float tilt(double x, double y, int variant, boolean crouching) {
+        float base = variant * 25f; // 0, 25 или 50
+        // Вправо переворачиваем при уводе вправо. Shift делает это и в центре, но не слева.
+        float toRight = crouching
+                ? Mth.clamp((float) (x + 0.2) * 5f, 0f, 1f)
+                : Mth.clamp((float) x * 3f, 0f, 1f);
+        // Наклон нарастает плавно, пока руки выдвигаются
+        float strength = Mth.clamp((float) (Math.abs(x) + y) * 3f, 0f, 1f);
+        return Mth.lerp(toRight, base, -Math.max(base, 35f)) * strength;
     }
 
     public record PosePacket(float x, float y, int variant) {
@@ -261,16 +266,10 @@ public class SomaliGuns {
             LocalPlayer player = Minecraft.getInstance().player;
             if (!holdingGun() || (x == 0 && y == 0)) return;
             PoseStack pose = event.getPoseStack();
-            pose.translate(x * 0.35, y * 0.18, 0.0);
-
-            // Поворот вокруг основания рук: их обрезанные концы остаются за экраном
-            pose.translate(0.35, -0.55, -0.2);
-            pose.mulPose(Axis.YP.rotationDegrees(-x * 12f));
-            pose.mulPose(Axis.XP.rotationDegrees(y * 10f));
-            pose.translate(-0.35, 0.55, 0.2);
+            pose.translate(x * 0.5, y * 0.35, 0.0);
 
             pose.translate(0.4, -0.4, -0.6);
-            pose.mulPose(Axis.ZP.rotationDegrees(tilt(x, variant, player.isCrouching())));
+            pose.mulPose(Axis.ZP.rotationDegrees(tilt(x, y, variant, player.isCrouching())));
             pose.translate(-0.4, 0.4, 0.6);
         }
 
@@ -306,7 +305,7 @@ public class SomaliGuns {
             float raised = aim - (float) pose.y * 1.2f;
             arm(rightArm, raised, turn - 0.15f);
             arm(leftArm, raised, turn + 0.5f);
-            roll = -tilt(pose.x, (int) pose.z, player.isCrouching()) * Mth.DEG_TO_RAD;
+            roll = -tilt(pose.x, pose.y, (int) pose.z, player.isCrouching()) * Mth.DEG_TO_RAD;
             aimPitch = aim;
             aimYaw = head.yRot;
             rightSleeve.copyFrom(rightArm);
