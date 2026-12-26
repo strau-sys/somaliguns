@@ -251,11 +251,13 @@ public class SomaliGuns {
         @SubscribeEvent(priority = EventPriority.HIGHEST)
         public static void onRenderHand(RenderHandEvent event) {
             if (holdingGun()) {
-                event.getPoseStack().translate(x * 0.22, y * 0.12, 0.0);
+                event.getPoseStack().translate(x * 0.5, y * 0.35, 0.0);
                 // Наклоняем автомат набок в некоторых позах
                 if (variant == 2 && (x != 0 || y != 0)) {
                     event.getPoseStack().translate(0.4, -0.4, -0.6);
-                    event.getPoseStack().mulPose(Axis.ZP.rotationDegrees(35));
+                    event.getPoseStack().// в центре и слева наклон влево, при уводе вправо переворачиваем
+                    float tilt = 35f - 70f * Mth.clamp(x * 3f, 0f, 1f);
+                    event.getPoseStack().mulPose(Axis.ZP.rotationDegrees(tilt));
                     event.getPoseStack().translate(-0.4, 0.4, 0.6);
                 }
             }
@@ -302,7 +304,7 @@ public class SomaliGuns {
             } else if (overhead) {                   // над головой, автомат боком
                 arm(rightArm, -2.4f, turn - 0.2f);
                 arm(leftArm, -2.2f, turn + 0.6f);
-                roll = Mth.HALF_PI;
+                roll = pose.x > 0.1 ? -Mth.HALF_PI : Mth.HALF_PI;
             } else if (variant == 0) {               // двумя руками из-за угла
                 arm(rightArm, aim, turn - 0.1f);
                 arm(leftArm, aim, turn + 0.5f);
@@ -312,7 +314,7 @@ public class SomaliGuns {
             } else {                                 // от бедра, автомат боком
                 arm(rightArm, -0.7f, turn - 0.1f);
                 arm(leftArm, -0.9f, turn + 0.6f);
-                roll = Mth.HALF_PI;
+                roll = pose.x > 0.1 ? -Mth.HALF_PI : Mth.HALF_PI;
             }
             aimPitch = aim;
             aimYaw = head.yRot;
