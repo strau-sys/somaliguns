@@ -79,6 +79,14 @@ public class SomaliGuns {
         return id != null && id.toString().equals("tacz:modern_kinetic_gun");
     }
 
+    // Наклон автомата в градусах (плюс = влево, минус = вправо).
+    // Используется и от первого, и от третьего лица.
+    private static float tilt(double x, int variant, boolean crouching) {
+        float base = variant * 35f; // 0, 35 или 70
+        float toRight = crouching ? 1f : Mth.clamp((float) x * 3f, 0f, 1f);
+        return Mth.lerp(toRight, base, -Math.max(base, 35f));
+    }
+
     public record PosePacket(float x, float y, int variant) {
         static void encode(PosePacket p, FriendlyByteBuf buf) {
             buf.writeFloat(p.x);
@@ -250,17 +258,20 @@ public class SomaliGuns {
         // Смещаем оружие в виде от первого лица (раньше, чем его нарисует TaCZ)
         @SubscribeEvent(priority = EventPriority.HIGHEST)
         public static void onRenderHand(RenderHandEvent event) {
-            if (holdingGun()) {
-                event.getPoseStack().translate(x * 0.5, y * 0.35, 0.0);
-                // Наклоняем автомат набок в некоторых позах
-                if (variant == 2 && (x != 0 || y != 0)) {
-                    event.getPoseStack().translate(0.4, -0.4, -0.6);
-                    // в центре и слева наклон влево, при уводе вправо переворачиваем
-                    float tilt = 35f - 70f * Mth.clamp(x * 3f, 0f, 1f);
-                    event.getPoseStack().mulPose(Axis.ZP.rotationDegrees(tilt));
-                    event.getPoseStack().translate(-0.4, 0.4, 0.6);
-                }
-            }
+            LocalPlayer player = Minecraft.getInstance().player;
+            if (!holdingGun() || (x == 0 && y == 0)) return;
+            PoseStack pose = event.getPoseStack();
+            pose.translate(x * 0.35, y * 0.18, 0.0);
+
+            // Поворот вокруг основания рук: их обрезанные концы остаются за экраном
+            pose.translate(0.35, -0.55, -0.2);
+            pose.mulPose(Axis.YP.rotationDegrees(-x * 12f));
+            pose.mulPose(Axis.XP.rotationDegrees(y * 10f));
+            pose.translate(-0.35, 0.55, 0.2);
+
+            pose.translate(0.4, -0.4, -0.6);
+            pose.mulPose(Axis.ZP.rotationDegrees(tilt(x, variant, player.isCrouching())));
+            pose.translate(-0.4, 0.4, 0.6);
         }
 
         @SubscribeEvent
@@ -290,32 +301,12 @@ public class SomaliGuns {
             posing = true;
             roll = 0;
 
-            int variant = (int) pose.z;
             float aim = -Mth.HALF_PI + head.xRot;
             float turn = head.yRot + (float) pose.x * 0.7f;
-            boolean overhead = pose.y > 0.4;
-
-            if (overhead && variant == 0) {          // двумя руками над головой
-                arm(rightArm, -2.7f, turn - 0.25f);
-                arm(leftArm, -2.7f, turn + 0.5f);
-            } else if (overhead && variant == 1) {   // одной рукой над головой
-                arm(rightArm, -2.95f, turn);
-                arm(leftArm, 0.2f, 0);
-            } else if (overhead) {                   // над головой, автомат боком
-                arm(rightArm, -2.4f, turn - 0.2f);
-                arm(leftArm, -2.2f, turn + 0.6f);
-                roll = pose.x > 0.1 ? -Mth.HALF_PI : Mth.HALF_PI;
-            } else if (variant == 0) {               // двумя руками из-за угла
-                arm(rightArm, aim, turn - 0.1f);
-                arm(leftArm, aim, turn + 0.5f);
-            } else if (variant == 1) {               // одной вытянутой рукой
-                arm(rightArm, aim - 0.2f, turn);
-                arm(leftArm, 0.2f, 0);
-            } else {                                 // от бедра, автомат боком
-                arm(rightArm, -0.7f, turn - 0.1f);
-                arm(leftArm, -0.9f, turn + 0.6f);
-                roll = pose.x > 0.1 ? -Mth.HALF_PI : Mth.HALF_PI;
-            }
+            float raised = aim - (float) pose.y * 1.2f;
+            arm(rightArm, raised, turn - 0.15f);
+            arm(leftArm, raised, turn + 0.5f);
+            roll = -tilt(pose.x, (int) pose.z, player.isCrouching()) * Mth.DEG_TO_RAD;
             aimPitch = aim;
             aimYaw = head.yRot;
             rightSleeve.copyFrom(rightArm);
